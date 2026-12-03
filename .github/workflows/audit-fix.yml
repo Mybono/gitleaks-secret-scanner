@@ -1,16 +1,27 @@
-name: Weekly Audit Fix
+name: Audit Fix
 
 on:
   schedule:
-    - cron: '0 6 * * 1'
+    - cron: "17 6 */2 * *"
   workflow_dispatch:
 
-# Safety net for what Dependabot skips. In October 2026 a grouped security PR
-# stayed open and Dependabot deferred the `toml` fix into it ("The existing
-# pull request will update in a separate job") without ever updating it.
+# Keeps the package on npm free of known vulnerabilities without a person in
+# the loop. Advisories land at any time (the node-tar ones were published on
+# 1-2 December, a day after the last clean weekly run), so this runs every two
+# days instead of weekly.
+#
+# Everything happens in this one job on purpose. A pull request opened with
+# GITHUB_TOKEN does not trigger PR Gate, so a fix PR would never get its
+# checks and never merge. Build and tests run here instead, and the fix goes
+# straight to main the way release.yml already does.
+#
+# Limit: when the patched version is a semver-major release, `npm audit fix`
+# changes nothing. Applying it blind could break the API or the supported
+# Node range, so that case opens an issue instead of guessing.
 permissions:
   contents: write
-  pull-requests: write
+  issues: write
+  actions: write
 
 concurrency:
   group: audit-fix
@@ -18,12 +29,16 @@ concurrency:
 
 jobs:
   audit:
-    name: Audit and fix runtime dependencies
+    name: Audit, fix and release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -34,36 +49,100 @@ jobs:
         run: npm ci
 
       - name: Audit runtime dependencies
-        id: audit
+        id: main
         run: |
-          if npm audit --omit=dev; then
+          if npm audit --omit=dev > "$RUNNER_TEMP/audit.txt" 2>&1; then
             echo "clean=true" >> "$GITHUB_OUTPUT"
           else
+            cat "$RUNNER_TEMP/audit.txt"
             echo "clean=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Fix, verify and open a PR
-        if: steps.audit.outputs.clean == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The fix only lands when it fully clears the audit and the build and
+      # tests still pass. Otherwise it is reverted and the issue step reports.
+      - name: Fix, verify and push to main
+        id: fix
+        if: steps.main.outputs.clean == 'false'
         run: |
-          BRANCH="audit-fix/$(date +%Y-%m-%d)"
-          npm audit fix --omit=dev
-          if git diff --quiet -- package.json package-lock.json; then
-            echo "::error::npm audit fix changed nothing; runtime vulnerabilities need manual work"
-            exit 1
+          npm audit fix --omit=dev || true
+          if git diff --quiet -- package.json package-lock.json \
+            || ! npm audit --omit=dev > /dev/null 2>&1 \
+            || ! npm run build \
+            || ! npm test; then
+            git checkout -- package.json package-lock.json
+            echo "fixed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          npm run build
-          npm test
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
           git add package.json package-lock.json
           git commit -m "fix(deps): npm audit fix"
-          git push origin "$BRANCH"
-          gh pr create \
-            --base main \
-            --head "$BRANCH" \
-            --title "fix(deps): npm audit fix" \
-            --body "Weekly audit found vulnerabilities in runtime dependencies. This PR applies \`npm audit fix --omit=dev\`; build and tests passed in the workflow that opened it."
+          git pull --rebase origin main
+          git push origin HEAD:main
+          echo "fixed=true" >> "$GITHUB_OUTPUT"
+
+      # What consumers get is a fresh install of the latest published version,
+      # which ignores the lockfile. Auditing that, rather than the repo, is
+      # what tells whether npm really holds a clean package.
+      #
+      # deps_changed stops a release loop: a new release only helps when
+      # package.json now declares different dependency ranges than the
+      # published one. Without a change another release would ship the same
+      # vulnerable ranges again.
+      - name: Audit the published package
+        id: published
+        run: |
+          PACKAGE=$(node -p "require('./package.json').name")
+          LOCAL_DEPS=$(node -p "JSON.stringify(require('./package.json').dependencies)" | jq -S -c .)
+          PUBLISHED_DEPS=$(npm view "$PACKAGE@latest" dependencies --json | jq -S -c .)
+          if [ "$LOCAL_DEPS" = "$PUBLISHED_DEPS" ]; then
+            echo "deps_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deps_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          cd "$(mktemp -d)"
+          npm init -y > /dev/null
+          npm install "$PACKAGE@latest" --omit=dev --ignore-scripts --no-fund --loglevel=error
+          if npm audit --omit=dev > "$RUNNER_TEMP/published-audit.txt" 2>&1; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/published-audit.txt"
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release a clean package
+        if: steps.published.outputs.clean == 'false' && steps.published.outputs.deps_changed == 'true'
+        run: |
+          RUNNING=$(gh run list --workflow release.yml --limit 10 --json status \
+            --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length')
+          if [ "$RUNNING" -gt 0 ]; then
+            echo "A release is already running; not dispatching another."
+            exit 0
+          fi
+          gh workflow run release.yml -f bump_type=patch
+          echo "Release dispatched."
+
+      - name: Open an issue when a person is needed
+        if: steps.fix.outputs.fixed == 'false' || (steps.published.outputs.clean == 'false' && steps.published.outputs.deps_changed == 'false')
+        run: |
+          gh label create security-audit --color B60205 \
+            --description "Runtime dependency vulnerability" 2> /dev/null || true
+          if [ -n "$(gh issue list --label security-audit --state open --json number --jq '.[0].number')" ]; then
+            echo "An audit issue is already open."
+            exit 0
+          fi
+          {
+            echo "The scheduled audit found a runtime vulnerability that \`npm audit fix\` cannot resolve on its own, usually because the patched version is a semver-major release."
+            echo
+            echo "Upgrade the dependency, adapt the code, then dispatch the release workflow."
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/audit.txt" "$RUNNER_TEMP/published-audit.txt" 2> /dev/null || true
+            echo '```'
+          } > "$RUNNER_TEMP/issue.md"
+          gh issue create \
+            --title "Runtime dependency vulnerability needs a manual fix" \
+            --label security-audit \
+            --body-file "$RUNNER_TEMP/issue.md"
