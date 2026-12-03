@@ -232,17 +232,24 @@ async function downloadAndExtract(
         return reject(new Error(`Download failed with status code: ${response.statusCode}`));
       }
 
-      const extractor: NodeJS.WritableStream =
-        platform === 'win32' ? unzipper.Extract({ path: targetDir }) : tar.x({ C: targetDir });
+      if (platform === 'win32') {
+        response
+          .pipe(unzipper.Extract({ path: targetDir }))
+          .on('finish', () => {
+            resolve();
+          })
+          .on('error', (err: Error) => {
+            reject(new Error(`ZIP extraction failed: ${err.message}`));
+          });
 
-      response
-        .pipe(extractor)
-        .on('finish', () => {
-          resolve();
-        })
-        .on('error', (err: Error) => {
-          const archiveType = platform === 'win32' ? 'ZIP' : 'TAR';
-          reject(new Error(`${archiveType} extraction failed: ${err.message}`));
+        return;
+      }
+
+      tar
+        .extract({ input: response, cwd: targetDir })
+        .then(resolve)
+        .catch((err: Error) => {
+          reject(new Error(`TAR extraction failed: ${err.message}`));
         });
     });
 
